@@ -48,6 +48,8 @@ def train(
     callback_every_updates: int = 1,
     checkpoint_path: str | Path | None = None,
     log_name: str | None = None,
+    stop_after_epoch: int | None = None,
+    cosine_restart_fraction: float | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Train a generative model, optionally selecting EMA weights with validation_fn(model).
 
@@ -57,6 +59,11 @@ def train(
     at initialization/resumption and fixed update intervals. checkpoint_path saves
     optimizer, EMA, RNG and optional model training state; existing files resume.
     log_name optionally labels training messages with the experiment/model name.
+    stop_after_epoch ends a prefix run after that absolute epoch, keeping the
+    n_epochs schedule and saving resume state before any evaluation-weight restore.
+    Prefix runs return online weights; resume through checkpoint_path.
+    cosine_restart_fraction restarts cosine decay at that fraction of the full
+    update budget, retaining optimizer and EMA state.
     """
     logger = logging.getLogger(log_name or __name__)
     started = time.perf_counter()
@@ -66,12 +73,19 @@ def train(
     # Normalize scalar configuration first so errors are raised before setup work.
     batch_size = int(batch_size)
     n_epochs = int(n_epochs)
+    stop_after_epoch = None if stop_after_epoch is None else int(stop_after_epoch)
+    if stop_after_epoch is not None and not 1 <= stop_after_epoch <= n_epochs:
+        raise ValueError("stop_after_epoch must lie between 1 and n_epochs.")
     lr = float(lr)
     num_workers = int(num_workers)
     weight_decay = float(weight_decay)
     grad_clip_norm = None if grad_clip_norm is None else float(grad_clip_norm)
     warmup_steps = int(warmup_steps)
     cosine_eta_min_ratio = float(cosine_eta_min_ratio)
+    if cosine_restart_fraction is not None:
+        cosine_restart_fraction = float(cosine_restart_fraction)
+        if lr_schedule != "cosine" or not 0 < cosine_restart_fraction < 1:
+            raise ValueError("cosine_restart_fraction requires a cosine schedule and a fraction in (0, 1).")
     freq_logging = int(freq_logging)
     if freq_logging < 0:
         raise ValueError("freq_logging must be >= 0.")
@@ -191,6 +205,16 @@ def train(
             raise ValueError("cosine_eta_min_ratio must satisfy 0.0 <= cosine_eta_min_ratio < 1.0.")
         eta_min = float(opt.param_groups[0]["lr"]) * cosine_eta_min_ratio
         main_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=main_steps, eta_min=eta_min)
+        if cosine_restart_fraction is not None:
+            restart_step = math.ceil(n_epochs * steps_per_epoch * cosine_restart_fraction) - warmup_steps
+            if not 0 < restart_step < main_steps:
+                raise ValueError("cosine_restart_fraction must restart after warmup and before the final update.")
+
+            def cosine_multiplier(step):
+                progress = (step - restart_step) / (main_steps - restart_step) if step >= restart_step else step / main_steps
+                return cosine_eta_min_ratio + (1 - cosine_eta_min_ratio) * (1 + math.cos(math.pi * progress)) / 2
+
+            main_scheduler = torch.optim.lr_scheduler.LambdaLR(opt, cosine_multiplier)
     elif lr_schedule == "linear":
         main_scheduler = torch.optim.lr_scheduler.LinearLR(opt, start_factor=1.0, end_factor=0.0, total_iters=main_steps)
     else:
@@ -240,6 +264,8 @@ def train(
         "betas": betas,
     }
     stats: dict[str, Any] = {"epoch": [], "training_loss": []}
+    if cosine_restart_fraction is not None:
+        train_config["cosine_restart_fraction"] = cosine_restart_fraction
     if validation is not None or validation_fn is not None:
         stats["validation_loss"] = []
     history = []
@@ -324,7 +350,7 @@ def train(
     if update_callback is not None:
         validation_seconds += time.perf_counter() - observation_started
     epoch_idx = first_epoch
-    for epoch in range(first_epoch, n_epochs):
+    for epoch in range(first_epoch, n_epochs if stop_after_epoch is None else stop_after_epoch):
         epoch_idx = epoch + 1
         epoch_loss_sum = None if saved_epoch_loss is None else saved_epoch_loss.to(device)
         epoch_loss_count = saved_epoch_count
@@ -454,7 +480,7 @@ def train(
             stats["training_loss"].append(last_epoch_loss)
             if validation is not None or validation_fn is not None:
                 stats["validation_loss"].append(last_validation_loss)
-            history.append({"epoch": epoch_idx, "updates": global_step, "loss": last_epoch_loss,
+            history.append({"epoch": epoch_idx, "updates": global_step, "loss": last_epoch_loss, "lr": opt.param_groups[0]["lr"],
                             "elapsed_seconds": elapsed_before_resume + time.perf_counter() - started,
                             "optimization_seconds": optimization_seconds, "validation_seconds": validation_seconds,
                             **({"smoothing_std": generative_model.smoothing_std} if hasattr(generative_model, "smoothing_std") else {}), **metrics})
@@ -468,10 +494,14 @@ def train(
 
         if should_log:
             lr_now = opt.param_groups[0]["lr"]
-            validation_log = f" | {validation_metric}={last_validation_loss:.6g}" if validation is not None or validation_fn is not None else ""
-            smoothing_log = f" | smoothing_std={generative_model.smoothing_std:.4g}" if hasattr(generative_model, "smoothing_std") else ""
-            logger.info("epoch %d/%d | update=%d/%d | loss=%.6f%s | lr=%.3e%s",
-                        epoch_idx, n_epochs, global_step, n_epochs * steps_per_epoch, last_epoch_loss, validation_log, lr_now, smoothing_log)
+            labels = {"validation_loss": "val-loss", "validation_objective": "val-loss", "training_sw2": "tr-SW2", "validation_sw2": "val-SW2"}
+            values = {validation_metric: last_validation_loss} if validation is not None or validation_fn is not None else {}
+            values.update(metrics)
+            fields = [f"{label}={values[name]:.3g}" for name, label in labels.items() if name in values]
+            fields.extend(f"{name}={value:.3g}" for name, value in values.items() if name not in labels)
+            validation_log = " " + " ".join(fields) if fields else ""
+            smoothing_log = f" smoothing={generative_model.smoothing_std:.2g}" if hasattr(generative_model, "smoothing_std") else ""
+            logger.info("epoch %d/%d tr-loss=%.4g%s lr=%.2g%s", epoch_idx, n_epochs, last_epoch_loss, validation_log, lr_now, smoothing_log)
 
         if early_stopping_patience is not None and epochs_without_improvement >= early_stopping_patience:
             logger.info("train | early stop at epoch %d | best epoch %d | validation %.6f",
@@ -486,10 +516,11 @@ def train(
 
     if validation is not None or validation_fn is not None:
         stats.update({"best_epoch": best_epoch, "best_validation_loss": best_validation_loss})
-    if best_state is not None:
+    prefix_run = stop_after_epoch is not None and epoch_idx < n_epochs
+    if best_state is not None and not prefix_run:
         net.load_state_dict(best_state)
         logger.info("train | restored best validation weights from epoch %d", best_epoch)
-    elif ema_net is not None:
+    elif ema_net is not None and not prefix_run:
         net.load_state_dict(ema_net.state_dict())
 
     if ckpt_path is not None:

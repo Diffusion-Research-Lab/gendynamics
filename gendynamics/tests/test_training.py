@@ -120,6 +120,54 @@ def test_train_can_stop_after_validation_stalls():
     assert diagnostics["stats"]["best_epoch"] == 1
 
 
+@pytest.mark.parametrize("restart_fraction", [None, 0.4, 0.6])
+def test_pilot_continuation_matches_full_schedule_and_preserves_best_weights(tmp_path, restart_fraction):
+    torch.manual_seed(7)
+    data = torch.randn(24, 3)
+    options = dict(n_epochs=4, batch_size=8, lr=1e-3, warmup_steps=2, cosine_eta_min_ratio=0.05,
+                   ema_decay=0.9, restore_best=True, freq_logging=0, cosine_restart_fraction=restart_fraction)
+    scores = (3.0, 1.0, 2.0, 4.0)
+
+    def run(path, stop=None):
+        torch.manual_seed(42)
+        model = _DummyGenerativeModel(3)
+        first_epoch = 0 if not path.exists() else torch.load(path, weights_only=False)["epoch"]
+        values = iter(scores[first_epoch:])
+        model, diagnostics = train(model, data, checkpoint_path=path, stop_after_epoch=stop,
+                                   validation_fn=lambda fitted: next(values), **options)
+        return model, diagnostics, torch.load(path, weights_only=False), torch.get_rng_state()
+
+    full, full_diagnostics, full_state, full_rng = run(tmp_path / "full.pt")
+    _, pilot_diagnostics, pilot_state, _ = run(tmp_path / "pilot.pt", stop=2)
+    assert pilot_diagnostics["stats"]["epochs"] == 2
+    assert pilot_diagnostics["train_config"]["n_epochs"] == 4
+    assert "stop_after_epoch" not in pilot_state["train_config"]
+    assert pilot_state["update"] == 6
+    resumed, diagnostics, state, rng = run(tmp_path / "pilot.pt")
+    assert diagnostics["stats"]["best_epoch"] == 2
+    assert diagnostics["stats"]["best_validation_loss"] == 1.0
+    assert diagnostics["stats"]["validation_loss"] == full_diagnostics["stats"]["validation_loss"]
+
+    def identical(actual, expected):
+        if isinstance(expected, torch.Tensor):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        elif isinstance(expected, dict):
+            assert actual.keys() == expected.keys()
+            for key in expected:
+                identical(actual[key], expected[key])
+        elif isinstance(expected, (list, tuple)):
+            assert len(actual) == len(expected)
+            for value, reference in zip(actual, expected):
+                identical(value, reference)
+        else:
+            assert actual == expected
+
+    for key in ("model", "ema", "optimizer", "scheduler", "best", "rng"):
+        identical(state[key], full_state[key])
+    identical(resumed._net.state_dict(), full._net.state_dict())
+    identical(rng, full_rng)
+
+
 def test_train_can_log_grad_norm_when_requested():
     x = torch.randn(96, 3, dtype=torch.float32)
     _, diagnostics = _run_train(x, n_epochs=3, log_grad_norm=True)
@@ -244,12 +292,55 @@ def test_train_rejects_source_with_wrong_dimension():
 @pytest.mark.parametrize("kwargs, match", [
     ({"stats_freq_epochs": 0}, "stats_freq_epochs"),
     ({"lr_schedule": "bad_schedule"}, "Unknown lr_schedule"),
+    ({"stop_after_epoch": 0}, "stop_after_epoch"),
+    ({"stop_after_epoch": 3}, "stop_after_epoch"),
 ])
 def test_train_rejects_invalid_options(kwargs, match):
     x = torch.randn(8, 2, dtype=torch.float32)
 
     with pytest.raises(ValueError, match=match):
         _run_train(x, **kwargs)
+
+
+def test_cosine_restart_preserves_prefix_and_uses_a_full_clean_phase_decay(monkeypatch, tmp_path):
+    original = torch.optim.AdamW
+    rates = []
+
+    class RecordingAdamW(original):
+        def step(self, *args, **kwargs):
+            rates.append(self.param_groups[0]["lr"])
+            return super().step(*args, **kwargs)
+
+    monkeypatch.setattr(torch.optim, "AdamW", RecordingAdamW)
+    data = torch.zeros(8, 2)
+    options = dict(n_epochs=10, batch_size=4, lr=1e-3, warmup_steps=2,
+                   lr_schedule="cosine", cosine_eta_min_ratio=0.05, freq_logging=0)
+    _run_train(data, **options)
+    baseline = rates.copy()
+    rates.clear()
+    checkpoint = tmp_path / "restart.pt"
+    _, diagnostics = _run_train(data, **options, cosine_restart_fraction=0.6, checkpoint_path=checkpoint)
+    assert rates[:12] == pytest.approx(baseline[:12], rel=1e-12)
+    assert rates[12] == pytest.approx(1e-3)
+    assert rates[12] > rates[11]
+    assert all(a > b for a, b in zip(rates[12:], rates[13:]))
+    state = torch.load(checkpoint, weights_only=False)
+    assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(5e-5)
+    recorded = [entry["lr"] for entry in diagnostics["stats"]["history"]]
+    assert recorded == pytest.approx(rates[2::2] + [5e-5])
+    assert diagnostics["train_config"]["cosine_restart_fraction"] == 0.6
+
+
+@pytest.mark.parametrize("options", [
+    {"cosine_restart_fraction": 0.6},
+    {"lr_schedule": "cosine", "cosine_restart_fraction": 0},
+    {"lr_schedule": "cosine", "cosine_restart_fraction": 1},
+    {"lr_schedule": "cosine", "cosine_restart_fraction": float("nan")},
+    {"lr_schedule": "cosine", "cosine_restart_fraction": 0.5, "warmup_steps": 2},
+])
+def test_cosine_restart_rejects_invalid_schedule_or_boundary(options):
+    with pytest.raises(ValueError, match="cosine_restart_fraction"):
+        _run_train(torch.zeros(8, 2), **options)
 
 
 def test_save_ckpt_writes_file_and_symlink(tmp_path):
