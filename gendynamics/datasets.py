@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 import torch
-from ._noise import sample_checker, sample_exponential, sample_gaussian, sample_scaled_isotropic_alpha_stable, sample_spiral, sample_student_t, sample_unbalanced_highdim_alpha_stable_mixture, sample_unbalanced_highdim_gaussian_mixture
+from ._noise import sample_checker, sample_elliptical_alpha_stable_mixture, sample_exponential, sample_gaussian, sample_scaled_isotropic_alpha_stable, sample_spiral, sample_student_t, sample_unbalanced_highdim_alpha_stable_mixture, sample_unbalanced_highdim_gaussian_mixture
 
 DatasetSampler = Callable[..., torch.Tensor]
 SamplerKwargBuilders = dict[str, Callable[[dict[str, Any]], Any]]
@@ -238,6 +238,23 @@ def _build_return_metadata(
 
 
 SYNTHETIC_DATASETS: dict[str, DatasetEntry] = {
+    "elliptical_alpha_stable_mixture": _synthetic_entry(
+        "elliptical_alpha_stable_mixture",
+        sample_elliptical_alpha_stable_mixture,
+        description="Imbalanced mixture of full-rank elliptical alpha-stable components.",
+        tail_index_alpha="configurable",
+        sampler_kwargs_builders={
+            "dim": lambda kwargs: int(_getpop(kwargs, "dim", 10)),
+            "alpha": lambda kwargs: float(_getpop(kwargs, "alpha", 1.8)),
+            "n_modes": lambda kwargs: int(_getpop(kwargs, "n_modes", 16)),
+            "rank": lambda kwargs: int(_getpop(kwargs, "rank", 6)),
+            "imbalance_tau": lambda kwargs: float(_getpop(kwargs, "imbalance_tau", 1.2)),
+            "mean_scale": lambda kwargs: float(_getpop(kwargs, "mean_scale", 7.5)),
+            "base_scale": lambda kwargs: float(_getpop(kwargs, "base_scale", 0.55)),
+            "axis_ratio": lambda kwargs: float(_getpop(kwargs, "axis_ratio", 10.0)),
+            "structure_seed": lambda kwargs: int(_getpop(kwargs, "structure_seed", 0)),
+        },
+    ),
     "unbalanced_highdim_gaussian_mixture": _synthetic_entry(
         "unbalanced_highdim_gaussian_mixture",
         sample_unbalanced_highdim_gaussian_mixture,

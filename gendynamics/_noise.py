@@ -1,6 +1,7 @@
 """Noise and synthetic-data sampling functions."""
 
 import math
+from functools import lru_cache
 import numpy as np
 import scipy
 import torch
@@ -326,3 +327,60 @@ def sample_unbalanced_highdim_alpha_stable_mixture(
     noise = noise_iso + anisotropy * noise_axis
 
     return centers[mode_index] + base_scale * noise
+
+
+@lru_cache(maxsize=16)
+def _elliptical_mixture_transforms(dim: int, n_modes: int, axis_ratio: float, structure_seed: int,
+                                   device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    generator = torch.Generator(device=device).manual_seed(structure_seed + 2)
+    rotations = torch.linalg.qr(torch.randn(n_modes, dim, dim, generator=generator, device=device, dtype=dtype)).Q
+    scales = torch.logspace(0, math.log10(axis_ratio), dim, device=device, dtype=dtype)
+    scales = scales / scales.square().mean().sqrt()
+    return rotations * scales
+
+
+def sample_elliptical_alpha_stable_mixture(
+    n_samples: int,
+    dim: int,
+    alpha: float = 1.8,
+    n_modes: int = 16,
+    rank: int = 6,
+    imbalance_tau: float = 1.2,
+    mean_scale: float = 7.5,
+    base_scale: float = 0.55,
+    axis_ratio: float = 10.0,
+    structure_seed: int = 0,
+    device: torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Sample an imbalanced mixture of full-rank elliptical symmetric stable laws.
+
+    Component m is center_m + base_scale * A_m Z, for isotropic SαS noise Z.
+    A_m has a seeded independent rotation and log-spaced singular values with
+    max/min = axis_ratio and mean squared singular value one. This fixes the
+    trace of each scatter matrix, without assuming a finite covariance.
+    Geometry is shared across alpha values; cached transforms avoid repeated QR
+    decompositions when drawing reference samples in chunks.
+    """
+    if n_samples <= 0 or dim <= 0 or n_modes <= 1:
+        raise ValueError("Require n_samples > 0, dim > 0, and n_modes > 1")
+    if not 0 < alpha <= 2:
+        raise ValueError("alpha must be in (0, 2]")
+    if not math.isfinite(axis_ratio) or axis_ratio < 1:
+        raise ValueError("axis_ratio must be finite and at least one")
+    if not math.isfinite(imbalance_tau) or imbalance_tau < 0:
+        raise ValueError("imbalance_tau must be finite and non-negative")
+    if not all(math.isfinite(value) and value > 0 for value in (mean_scale, base_scale)):
+        raise ValueError("mean_scale and base_scale must be finite and positive")
+    device = torch.device(device)
+    centers, _, mode_index = _unbalanced_highdim_mixture_structure(
+        n_samples=n_samples, dim=dim, n_modes=n_modes, rank=rank, imbalance_tau=imbalance_tau,
+        mean_scale=mean_scale, structure_seed=structure_seed, device=device, dtype=dtype,
+    )
+    transforms = _elliptical_mixture_transforms(dim, n_modes, axis_ratio, structure_seed, device, dtype)
+    noise = sample_scaled_isotropic_alpha_stable(n_samples, dim, alpha, device=device, dtype=dtype)
+    samples = torch.empty_like(noise)
+    for mode in range(n_modes):
+        selected = mode_index == mode
+        samples[selected] = centers[mode] + base_scale * (noise[selected] @ transforms[mode].T)
+    return samples
