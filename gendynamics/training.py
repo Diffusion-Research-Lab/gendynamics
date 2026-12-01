@@ -50,6 +50,8 @@ def train(
     log_name: str | None = None,
     stop_after_epoch: int | None = None,
     cosine_restart_fraction: float | None = None,
+    checkpoint_every_epochs: int = 1,
+    shuffle_seed: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Train a generative model, optionally selecting EMA weights with validation_fn(model).
 
@@ -57,7 +59,9 @@ def train(
     Without a callback, validation_data is evaluated through the model loss.
     update_callback(model, completed_updates, total_updates) observes EMA weights
     at initialization/resumption and fixed update intervals. checkpoint_path saves
-    optimizer, EMA, RNG and optional model training state; existing files resume.
+    optimizer, EMA, RNG and optional model/callback state; existing files resume.
+    checkpoint_every_epochs sets the resume-checkpoint interval, including the final epoch.
+    shuffle_seed fixes each epoch's data permutation independently of model randomness.
     log_name optionally labels training messages with the experiment/model name.
     stop_after_epoch ends a prefix run after that absolute epoch, keeping the
     n_epochs schedule and saving resume state before any evaluation-weight restore.
@@ -127,6 +131,8 @@ def train(
         raise ValueError("early_stopping_min_delta must be non-negative.")
     if not use_adamw and float(weight_decay) != 0.0:
         raise ValueError("weight_decay is only supported with AdamW in this trainer.")
+    if not isinstance(checkpoint_every_epochs, int) or checkpoint_every_epochs < 1:
+        raise ValueError("checkpoint_every_epochs must be a positive integer.")
 
     # Stage tensors without silently forcing them back to CPU.
     device = torch.device(device)
@@ -266,6 +272,10 @@ def train(
     stats: dict[str, Any] = {"epoch": [], "training_loss": []}
     if cosine_restart_fraction is not None:
         train_config["cosine_restart_fraction"] = cosine_restart_fraction
+    if checkpoint_every_epochs != 1:
+        train_config["checkpoint_every_epochs"] = checkpoint_every_epochs
+    if shuffle_seed is not None:
+        train_config["shuffle_seed"] = shuffle_seed
     if validation is not None or validation_fn is not None:
         stats["validation_loss"] = []
     history = []
@@ -298,6 +308,8 @@ def train(
             ema_net.load_state_dict(state["ema"])
         if hasattr(generative_model, "load_training_state_dict"):
             generative_model.load_training_state_dict(state["model_training"])
+        if state.get("callback") is not None and hasattr(update_callback, "load_state_dict"):
+            update_callback.load_state_dict(state["callback"])
         first_epoch, next_start, permutation = state["epoch"], state["next_start"], state["permutation"]
         saved_epoch_loss, saved_epoch_count = state["epoch_loss"], state["epoch_count"]
         stats, history, global_step = state["stats"], state["history"], state["update"]
@@ -313,11 +325,14 @@ def train(
     def save_resume(epoch, start, perm, loss_sum, loss_count):
         if checkpoint_path is None:
             return
+        if global_step % (checkpoint_every_epochs * steps_per_epoch) and global_step != n_epochs * steps_per_epoch:
+            return
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         state = {"train_config": train_config, "n_samples": len(target), "model": net.state_dict(),
                  "optimizer": opt.state_dict(), "scheduler": scheduler.state_dict(),
                  "ema": None if ema_net is None else ema_net.state_dict(),
                  "model_training": generative_model.training_state_dict() if hasattr(generative_model, "training_state_dict") else None,
+                 "callback": update_callback.state_dict() if hasattr(update_callback, "state_dict") else None,
                  "epoch": epoch, "next_start": start, "permutation": perm,
                  "epoch_loss": loss_sum, "epoch_count": loss_count, "update": global_step,
                  "stats": stats, "history": history, "best": (best_epoch, best_validation_loss, best_state),
@@ -358,7 +373,8 @@ def train(
             torch.cuda.synchronize(device)
         epoch_started = time.perf_counter()
 
-        perm = torch.randperm(len(target), device=target.device) if permutation is None else permutation.to(target.device)
+        generator = None if shuffle_seed is None else torch.Generator(device=target.device).manual_seed(shuffle_seed + epoch)
+        perm = torch.randperm(len(target), device=target.device, generator=generator) if permutation is None else permutation.to(target.device)
         for start in range(next_start, len(target), batch_size):
             x = target[perm[start: start + batch_size]]
             if target_pin:
