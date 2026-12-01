@@ -513,7 +513,8 @@ def train(
             labels = {"validation_loss": "val-loss", "validation_objective": "val-loss", "training_sw2": "tr-SW2", "validation_sw2": "val-SW2"}
             values = {validation_metric: last_validation_loss} if validation is not None or validation_fn is not None else {}
             values.update(metrics)
-            fields = [f"{label}={values[name]:.3g}" for name, label in labels.items() if name in values]
+            fields = [f"{label}={values[name]:.3e}" if name.endswith("sw2") else f"{label}={values[name]:.3g}"
+                      for name, label in labels.items() if name in values]
             fields.extend(f"{name}={value:.3g}" for name, value in values.items() if name not in labels)
             validation_log = " " + " ".join(fields) if fields else ""
             smoothing_log = f" smoothing={generative_model.smoothing_std:.2g}" if hasattr(generative_model, "smoothing_std") else ""
