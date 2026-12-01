@@ -2,7 +2,6 @@
 
 import numpy as np
 import torch
-import ot
 from ._abs import GaussianFlowAbstract
 from ._schedules import build_flow_timesteps
 from ._solvers import sample_flow, sample_flow_adaptive_heun
@@ -199,6 +198,8 @@ class GaussianFlowOTLinear(GaussianFlowAbstract):
     @torch.no_grad()
     def _sample_ot_coupling(self, x_0, x_1):
         """Sample pairs from the empirical minibatch OT plan."""
+        import ot
+
         n_0, n_1 = x_0.shape[0], x_1.shape[0]
         x_0_flat = x_0.reshape(n_0, -1)
         x_1_flat = x_1.reshape(n_1, -1)

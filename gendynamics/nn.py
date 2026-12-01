@@ -4,7 +4,15 @@ import math
 from typing import Literal
 import torch
 import torch.nn as nn
-from diffusers import Transformer2DModel, UNet2DModel
+
+
+def __getattr__(name):
+    if name in ("Transformer2DModel", "UNet2DModel"):
+        import diffusers
+        model = getattr(diffusers, name)
+        globals()[name] = model
+        return model
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _diffusers_timesteps(
@@ -167,6 +175,7 @@ class UNetModel(nn.Module):
             kwargs.setdefault("resnet_time_scale_shift", "scale_shift")
 
         self.num_train_timesteps = int(n_steps)
+        from diffusers import UNet2DModel
         self.model = UNet2DModel(
             sample_size=sample_size,
             in_channels=in_channels,
@@ -259,6 +268,7 @@ class TransformerModel(nn.Module):
         self.num_train_timesteps = int(n_steps)
         self.timestep_mode = timestep_mode
         self.validate_timestep_range = bool(validate_timestep_range)
+        from diffusers import Transformer2DModel
         self.model = Transformer2DModel(
             sample_size=height,
             patch_size=patch_size,
