@@ -59,7 +59,7 @@ def train(
     Without a callback, validation_data is evaluated through the model loss.
     update_callback(model, completed_updates, total_updates) observes EMA weights
     at initialization/resumption and fixed update intervals. checkpoint_path saves
-    optimizer, EMA, RNG and optional model/callback state; existing files resume.
+    optimizer, EMA, AMP scaler, RNG and optional model/callback state; existing files resume.
     checkpoint_every_epochs sets the resume-checkpoint interval, including the final epoch.
     shuffle_seed fixes each epoch's data permutation independently of model randomness.
     log_name optionally labels training messages with the experiment/model name.
@@ -136,13 +136,18 @@ def train(
 
     # Stage tensors without silently forcing them back to CPU.
     device = torch.device(device)
-    if amp_dtype not in (None, "bfloat16"):
-        raise ValueError("amp_dtype must be None or 'bfloat16'.")
-    use_bf16_amp = amp_dtype == "bfloat16"
-    if use_bf16_amp and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+    if amp_dtype not in (None, "float16", "bfloat16"):
+        raise ValueError("amp_dtype must be None, 'float16' or 'bfloat16'.")
+    use_fp16_amp = amp_dtype == "float16"
+    use_amp = amp_dtype is not None
+    autocast_dtype = torch.float16 if use_fp16_amp else torch.bfloat16
+    if use_fp16_amp and device.type != "cuda":
+        raise ValueError("float16 autocast requires a CUDA device.")
+    if amp_dtype == "bfloat16" and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
         raise ValueError("bfloat16 autocast requires a CUDA device with BF16 support.")
-    if use_bf16_amp and target_data.dtype != torch.float32:
-        raise ValueError("bfloat16 autocast requires float32 data and model parameters.")
+    if use_amp and target_data.dtype != torch.float32:
+        raise ValueError("autocast requires float32 data and model parameters.")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_amp)
     data_device = None if data_device is None else torch.device(data_device)
 
     target = target_data.detach()
@@ -270,6 +275,8 @@ def train(
         "betas": betas,
     }
     stats: dict[str, Any] = {"epoch": [], "training_loss": []}
+    if use_fp16_amp:
+        stats["amp_skipped_updates"] = 0
     if cosine_restart_fraction is not None:
         train_config["cosine_restart_fraction"] = cosine_restart_fraction
     if checkpoint_every_epochs != 1:
@@ -304,6 +311,8 @@ def train(
         net.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
+        if use_fp16_amp:
+            scaler.load_state_dict(state["grad_scaler"])
         if ema_net is not None:
             ema_net.load_state_dict(state["ema"])
         if hasattr(generative_model, "load_training_state_dict"):
@@ -340,6 +349,8 @@ def train(
                  "timing": (optimization_seconds, validation_seconds),
                  "elapsed": elapsed_before_resume + time.perf_counter() - started,
                  "rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None}
+        if use_fp16_amp:
+            state["grad_scaler"] = scaler.state_dict()
         temporary = checkpoint_path.with_suffix(".part")
         torch.save(state, temporary)
         temporary.replace(checkpoint_path)
@@ -392,20 +403,29 @@ def train(
             opt.zero_grad(set_to_none=True)
             if hasattr(generative_model, "set_training_progress"):
                 generative_model.set_training_progress(global_step + 1, n_epochs * steps_per_epoch)
-            # BF16 autocast keeps FP32 parameters and AdamW state; its exponent range needs no loss scaler.
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16_amp):
+            # Parameters and optimizer state stay FP32; autocast only changes eligible operations.
+            with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
                 loss = generative_model.loss(x, z=z)
             if loss.ndim != 0:
                 raise ValueError(f"generative_model.loss must return a scalar, got shape {tuple(loss.shape)}")
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite training loss at epoch {epoch_idx}.")
-            loss.backward()
+            # Disabled scaling is a no-op, keeping one update path for FP32, BF16 and FP16.
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             if grad_clip_norm is not None:
                 torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=grad_clip_norm)
-            opt.step()
-            scheduler.step()
+            scale = scaler.get_scale()
+            scaler.step(opt)
+            scaler.update()
+            stepped = scaler.get_scale() >= scale
+            if use_fp16_amp:
+                stats["amp_skipped_updates"] += int(not stepped)
+            # Overflow recovery must not advance the learning rate or EMA without an optimizer step.
+            if stepped:
+                scheduler.step()
             global_step += 1
-            if ema_net is not None:
+            if ema_net is not None and stepped:
                 with torch.no_grad():
                     for average, parameter in zip(ema_net.parameters(), net.parameters(), strict=True):
                         average.lerp_(parameter, 1 - ema_decay)
@@ -469,7 +489,7 @@ def train(
                                 z = z.pin_memory()
                             z = z.to(device=device, dtype=dtype, non_blocking=source_pin)
 
-                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16_amp):
+                        with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_amp):
                             loss = generative_model.loss(x, z=z)
                         if loss.ndim != 0:
                             raise ValueError(f"generative_model.loss must return a scalar, got shape {tuple(loss.shape)}")
@@ -527,7 +547,7 @@ def train(
 
         if should_checkpoint:
             _save_ckpt(ckpt_path, ckpt_keep_last, epoch_idx, epoch_idx * steps_per_epoch,
-                       last_epoch_loss, net, opt, scheduler, train_config)
+                       last_epoch_loss, net, opt, scheduler, train_config, scaler if use_fp16_amp else None)
         save_resume(epoch + 1, 0, None, None, 0)
         next_start, permutation, saved_epoch_loss, saved_epoch_count = 0, None, None, 0
 
@@ -542,7 +562,7 @@ def train(
 
     if ckpt_path is not None:
         _save_ckpt(ckpt_path, ckpt_keep_last, epoch_idx, epoch_idx * steps_per_epoch,
-                   last_epoch_loss, net, opt, scheduler, train_config)
+                   last_epoch_loss, net, opt, scheduler, train_config, scaler if use_fp16_amp else None)
 
     logger.info("train | done")
     if device.type == "cuda":
@@ -552,7 +572,7 @@ def train(
     return generative_model, {"train_config": train_config, "stats": stats}
 
 
-def _save_ckpt(ckpt_path, ckpt_keep_last, epoch_idx, global_step, last_loss, net, opt, scheduler, train_config) -> None:
+def _save_ckpt(ckpt_path, ckpt_keep_last, epoch_idx, global_step, last_loss, net, opt, scheduler, train_config, scaler=None) -> None:
     """Persist a checkpoint and rotate old ones."""
     if ckpt_path is None:
         return
@@ -566,6 +586,7 @@ def _save_ckpt(ckpt_path, ckpt_keep_last, epoch_idx, global_step, last_loss, net
         "opt_state": opt.state_dict(),
         "scheduler_state": scheduler.state_dict(),
         "train_config": train_config,
+        **({"grad_scaler": scaler.state_dict()} if scaler is not None else {}),
     }, fname)
 
     last = ckpt_path / "ckpt_last.pt"

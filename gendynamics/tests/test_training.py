@@ -379,3 +379,83 @@ def test_train_optional_features_complete(kwargs, expected_epochs):
     x = torch.randn(50, 2, dtype=torch.float32)
     _, diagnostics = _run_train(x, **kwargs)
     assert len(diagnostics["stats"]["training_loss"]) == expected_epochs
+
+
+def test_train_rejects_float16_amp_on_cpu():
+    """Reject FP16 training on CPU instead of silently disabling its gradient scaler."""
+    with pytest.raises(ValueError, match="requires a CUDA device"):
+        _run_train(torch.randn(8, 2), amp_dtype="float16")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for FP16 AMP")
+def test_train_float16_unscales_before_clipping_and_checkpoints_scaler(tmp_path, monkeypatch):
+    """Preserve FP32 parameters and enforce scale, unscale, clip, step and scaler-update ordering."""
+    events, dtypes = [], []
+    original_unscale = torch.amp.GradScaler.unscale_
+    original_step = torch.amp.GradScaler.step
+    original_update = torch.amp.GradScaler.update
+    original_clip = torch.nn.utils.clip_grad_norm_
+
+    def unscale(scaler, optimizer):
+        """Record explicit unscaling before gradient clipping."""
+        events.append("unscale")
+        return original_unscale(scaler, optimizer)
+
+    def clip(parameters, *args, **kwargs):
+        """Inspect unscaled FP32 gradients before applying the configured clipping threshold."""
+        assert events[-1] == "unscale"
+        events.append("clip")
+        parameters = list(parameters)
+        assert all(parameter.grad.dtype == torch.float32 for parameter in parameters if parameter.grad is not None)
+        return original_clip(parameters, *args, **kwargs)
+
+    def step(scaler, optimizer):
+        """Record the scaled optimizer step after clipping."""
+        assert events[-1] == "clip"
+        events.append("step")
+        return original_step(scaler, optimizer)
+
+    def update(scaler, *args, **kwargs):
+        """Record adaptive scaling after the optimizer step."""
+        assert events[-1] == "step"
+        events.append("update")
+        return original_update(scaler, *args, **kwargs)
+
+    def forward(module, inputs, output):
+        """Record the eligible network operation's autocast output dtype."""
+        dtypes.append(output.dtype)
+
+    monkeypatch.setattr(torch.amp.GradScaler, "unscale_", unscale)
+    monkeypatch.setattr(torch.amp.GradScaler, "step", step)
+    monkeypatch.setattr(torch.amp.GradScaler, "update", update)
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", clip)
+    model = _DummyGenerativeModel(2)
+    model._net.register_forward_hook(forward)
+    path = tmp_path / "amp.pt"
+    model, diagnostics = train(model, torch.randn(8, 2), batch_size=8, n_epochs=1, device="cuda",
+                               amp_dtype="float16", grad_clip_norm=.5, checkpoint_path=path)
+    assert events == ["unscale", "clip", "step", "update"]
+    assert dtypes == [torch.float16]
+    assert all(parameter.dtype == torch.float32 for parameter in model._net.parameters())
+    saved = torch.load(path, weights_only=False)
+    assert saved["train_config"]["amp_dtype"] == "float16" and saved["grad_scaler"]["scale"] > 0
+    assert diagnostics["stats"]["amp_skipped_updates"] in (0, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for FP16 AMP")
+def test_float16_resume_preserves_scaler_optimizer_and_ema(tmp_path):
+    """Match uninterrupted FP16 training after restoring the optimizer, scaler and EMA together."""
+    data = torch.arange(16, dtype=torch.float32).reshape(8, 2) / 16
+    options = dict(batch_size=4, n_epochs=2, lr=1e-3, device="cuda", amp_dtype="float16",
+                   grad_clip_norm=.5, ema_decay=.9, shuffle_seed=17, freq_logging=0)
+    torch.manual_seed(7)
+    complete, _ = train(_DummyGenerativeModel(2), data, checkpoint_path=tmp_path / "full.pt", **options)
+    torch.manual_seed(7)
+    path = tmp_path / "resume.pt"
+    train(_DummyGenerativeModel(2), data, checkpoint_path=path, stop_after_epoch=1, **options)
+    restored, _ = train(_DummyGenerativeModel(2), data, checkpoint_path=path, **options)
+    for first, second in zip(complete._net.parameters(), restored._net.parameters()):
+        torch.testing.assert_close(first, second, rtol=0, atol=0)
+    full_state, restored_state = [torch.load(item, weights_only=False) for item in (tmp_path / "full.pt", path)]
+    assert full_state["grad_scaler"] == restored_state["grad_scaler"]
+    assert full_state["stats"]["amp_skipped_updates"] == restored_state["stats"]["amp_skipped_updates"]
