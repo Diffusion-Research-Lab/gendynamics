@@ -52,6 +52,7 @@ def train(
     cosine_restart_fraction: float | None = None,
     checkpoint_every_epochs: int = 1,
     shuffle_seed: int | None = None,
+    amp_init_scale: float = 65536.0,
 ) -> tuple[Any, dict[str, Any]]:
     """Train a generative model, optionally selecting EMA weights with validation_fn(model).
 
@@ -147,7 +148,10 @@ def train(
         raise ValueError("bfloat16 autocast requires a CUDA device with BF16 support.")
     if use_amp and target_data.dtype != torch.float32:
         raise ValueError("autocast requires float32 data and model parameters.")
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_amp)
+    amp_init_scale = float(amp_init_scale)
+    if not math.isfinite(amp_init_scale) or amp_init_scale <= 0:
+        raise ValueError("amp_init_scale must be finite and positive.")
+    scaler = torch.amp.GradScaler("cuda", init_scale=amp_init_scale, enabled=use_fp16_amp)
     data_device = None if data_device is None else torch.device(data_device)
 
     target = target_data.detach()
@@ -275,6 +279,8 @@ def train(
         "betas": betas,
     }
     stats: dict[str, Any] = {"epoch": [], "training_loss": []}
+    if amp_init_scale != 65536.0:
+        train_config["amp_init_scale"] = amp_init_scale
     if use_fp16_amp:
         stats["amp_skipped_updates"] = 0
     if cosine_restart_fraction is not None:

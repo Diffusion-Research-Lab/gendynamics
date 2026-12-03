@@ -433,12 +433,13 @@ def test_train_float16_unscales_before_clipping_and_checkpoints_scaler(tmp_path,
     model._net.register_forward_hook(forward)
     path = tmp_path / "amp.pt"
     model, diagnostics = train(model, torch.randn(8, 2), batch_size=8, n_epochs=1, device="cuda",
-                               amp_dtype="float16", grad_clip_norm=.5, checkpoint_path=path)
+                               amp_dtype="float16", amp_init_scale=4096, grad_clip_norm=.5, checkpoint_path=path)
     assert events == ["unscale", "clip", "step", "update"]
     assert dtypes == [torch.float16]
     assert all(parameter.dtype == torch.float32 for parameter in model._net.parameters())
     saved = torch.load(path, weights_only=False)
-    assert saved["train_config"]["amp_dtype"] == "float16" and saved["grad_scaler"]["scale"] > 0
+    assert saved["train_config"]["amp_dtype"] == "float16" and 0 < saved["grad_scaler"]["scale"] <= 4096
+    assert saved["train_config"]["amp_init_scale"] == 4096
     assert diagnostics["stats"]["amp_skipped_updates"] in (0, 1)
 
 
@@ -447,7 +448,7 @@ def test_float16_resume_preserves_scaler_optimizer_and_ema(tmp_path):
     """Match uninterrupted FP16 training after restoring the optimizer, scaler and EMA together."""
     data = torch.arange(16, dtype=torch.float32).reshape(8, 2) / 16
     options = dict(batch_size=4, n_epochs=2, lr=1e-3, device="cuda", amp_dtype="float16",
-                   grad_clip_norm=.5, ema_decay=.9, shuffle_seed=17, freq_logging=0)
+                   grad_clip_norm=.5, amp_init_scale=4096, ema_decay=.9, shuffle_seed=17, freq_logging=0)
     torch.manual_seed(7)
     complete, _ = train(_DummyGenerativeModel(2), data, checkpoint_path=tmp_path / "full.pt", **options)
     torch.manual_seed(7)
@@ -459,3 +460,10 @@ def test_float16_resume_preserves_scaler_optimizer_and_ema(tmp_path):
     full_state, restored_state = [torch.load(item, weights_only=False) for item in (tmp_path / "full.pt", path)]
     assert full_state["grad_scaler"] == restored_state["grad_scaler"]
     assert full_state["stats"]["amp_skipped_updates"] == restored_state["stats"]["amp_skipped_updates"]
+
+
+@pytest.mark.parametrize("scale", [0, -1, float("nan"), float("inf")])
+def test_amp_initial_scale_must_be_finite_and_positive(scale):
+    """Reject invalid scale settings before training or optimizer initialization."""
+    with pytest.raises(ValueError, match="amp_init_scale must be finite and positive"):
+        _run_train(torch.randn(4, 2), amp_init_scale=scale)
