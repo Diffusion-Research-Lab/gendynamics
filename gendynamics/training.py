@@ -415,12 +415,20 @@ def train(
             if loss.ndim != 0:
                 raise ValueError(f"generative_model.loss must return a scalar, got shape {tuple(loss.shape)}")
             if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite training loss at epoch {epoch_idx}.")
+                raise RuntimeError(f"Non-finite training loss at epoch {epoch_idx}, update {global_step + 1}, lr={opt.param_groups[0]['lr']:.6g} (before backward).")
             # Disabled scaling is a no-op, keeping one update path for FP32, BF16 and FP16.
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
-            if grad_clip_norm is not None:
-                torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=grad_clip_norm)
+            if grad_clip_norm is not None or not use_fp16_amp:
+                try:
+                    torch.nn.utils.clip_grad_norm_(
+                        net.parameters(), max_norm=float('inf') if grad_clip_norm is None else grad_clip_norm,
+                        error_if_nonfinite=not use_fp16_amp,
+                    )
+                except RuntimeError as error:
+                    if 'non-finite' not in str(error):
+                        raise
+                    raise RuntimeError(f"Non-finite gradients at epoch {epoch_idx}, update {global_step + 1}, lr={opt.param_groups[0]['lr']:.6g} (gradient norm): {error}") from error
             scale = scaler.get_scale()
             scaler.step(opt)
             scaler.update()
