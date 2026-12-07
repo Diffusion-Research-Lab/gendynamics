@@ -10,6 +10,12 @@ from typing import Any, Callable
 import torch
 
 
+def _plateau_cosine(step, hold_steps, decay_steps, minimum):
+    """Return a constant multiplier followed by a cosine decay to the requested floor."""
+    progress = min(1.0, max(0.0, (step - hold_steps) / decay_steps))
+    return minimum + (1 - minimum) * (1 + math.cos(math.pi * progress)) / 2
+
+
 def train(
     generative_model,
     target_data: torch.Tensor,
@@ -53,6 +59,7 @@ def train(
     checkpoint_every_epochs: int = 1,
     shuffle_seed: int | None = None,
     amp_init_scale: float = 65536.0,
+    cosine_decay_fraction: float = 1.0,
 ) -> tuple[Any, dict[str, Any]]:
     """Train a generative model, optionally selecting EMA weights with validation_fn(model).
 
@@ -69,6 +76,8 @@ def train(
     Prefix runs return online weights; resume through checkpoint_path.
     cosine_restart_fraction restarts cosine decay at that fraction of the full
     update budget, retaining optimizer and EMA state.
+    cosine_decay_fraction restricts cosine decay to the final fraction of the
+    update budget, holding the learning rate constant after warmup beforehand.
     """
     logger = logging.getLogger(log_name or __name__)
     started = time.perf_counter()
@@ -87,6 +96,11 @@ def train(
     grad_clip_norm = None if grad_clip_norm is None else float(grad_clip_norm)
     warmup_steps = int(warmup_steps)
     cosine_eta_min_ratio = float(cosine_eta_min_ratio)
+    cosine_decay_fraction = float(cosine_decay_fraction)
+    if not 0 < cosine_decay_fraction <= 1 or (cosine_decay_fraction != 1 and lr_schedule != "cosine"):
+        raise ValueError("cosine_decay_fraction requires a cosine schedule and a fraction in (0, 1].")
+    if cosine_decay_fraction != 1 and cosine_restart_fraction is not None:
+        raise ValueError("cosine_decay_fraction cannot be combined with cosine_restart_fraction.")
     if cosine_restart_fraction is not None:
         cosine_restart_fraction = float(cosine_restart_fraction)
         if lr_schedule != "cosine" or not 0 < cosine_restart_fraction < 1:
@@ -220,6 +234,11 @@ def train(
             raise ValueError("cosine_eta_min_ratio must satisfy 0.0 <= cosine_eta_min_ratio < 1.0.")
         eta_min = float(opt.param_groups[0]["lr"]) * cosine_eta_min_ratio
         main_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=main_steps, eta_min=eta_min)
+        if cosine_decay_fraction != 1:
+            hold_steps = max(0, round(n_epochs * steps_per_epoch * (1 - cosine_decay_fraction)) - warmup_steps)
+            decay_steps = max(1, main_steps - hold_steps)
+
+            main_scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: _plateau_cosine(step, hold_steps, decay_steps, cosine_eta_min_ratio))
         if cosine_restart_fraction is not None:
             restart_step = math.ceil(n_epochs * steps_per_epoch * cosine_restart_fraction) - warmup_steps
             if not 0 < restart_step < main_steps:
@@ -285,6 +304,8 @@ def train(
         stats["amp_skipped_updates"] = 0
     if cosine_restart_fraction is not None:
         train_config["cosine_restart_fraction"] = cosine_restart_fraction
+    if cosine_decay_fraction != 1:
+        train_config["cosine_decay_fraction"] = cosine_decay_fraction
     if checkpoint_every_epochs != 1:
         train_config["checkpoint_every_epochs"] = checkpoint_every_epochs
     if shuffle_seed is not None:

@@ -294,12 +294,29 @@ def test_train_rejects_source_with_wrong_dimension():
     ({"lr_schedule": "bad_schedule"}, "Unknown lr_schedule"),
     ({"stop_after_epoch": 0}, "stop_after_epoch"),
     ({"stop_after_epoch": 3}, "stop_after_epoch"),
+    ({"cosine_decay_fraction": 0}, "cosine_decay_fraction"),
+    ({"cosine_decay_fraction": float("nan")}, "cosine_decay_fraction"),
+    ({"cosine_decay_fraction": .2}, "cosine_decay_fraction"),
+    ({"lr_schedule": "cosine", "cosine_decay_fraction": .2, "cosine_restart_fraction": .5}, "cannot be combined"),
 ])
 def test_train_rejects_invalid_options(kwargs, match):
     x = torch.randn(8, 2, dtype=torch.float32)
 
     with pytest.raises(ValueError, match=match):
         _run_train(x, **kwargs)
+
+
+@pytest.mark.parametrize("warmup,total", [(10, 30_000), (2000, 147_000), (10, 12_000), (2000, 58_800)])
+def test_plateau_cosine_boundaries_are_independent_of_warmup(warmup, total):
+    """Check the constant interval, cosine midpoint and floor without training a model."""
+    from gendynamics.training import _plateau_cosine
+    hold = round(.8 * total) - warmup
+    decay = total - warmup - hold
+    assert _plateau_cosine(0, hold, decay, .05) == 1.
+    assert _plateau_cosine(hold, hold, decay, .05) == 1.
+    assert _plateau_cosine(hold + decay / 2, hold, decay, .05) == pytest.approx(.525)
+    assert _plateau_cosine(total - warmup, hold, decay, .05) == pytest.approx(.05)
+    assert _plateau_cosine(total, hold, decay, .05) == pytest.approx(.05)
 
 
 def test_cosine_restart_preserves_prefix_and_uses_a_full_clean_phase_decay(monkeypatch, tmp_path):
